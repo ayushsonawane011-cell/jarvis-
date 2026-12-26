@@ -2087,6 +2087,9 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
         otherwise ``~/.openjarvis/config.toml``.
     """
     _ensure_config_dir()
+    from openjarvis.core.env import load_env_files
+
+    load_env_files()
     hw = detect_hardware()
     cfg = JarvisConfig(hardware=hw)
     cfg.engine.default = recommend_engine(hw)
@@ -2169,6 +2172,11 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
     # Apply profile even without a config file (in case defaults set one)
     if not config_path.exists() and cfg.security.profile:
         apply_security_profile(cfg.security, cfg.server)
+
+    env_model = os.environ.get("OPENJARVIS_MODEL", "").strip()
+    if env_model:
+        cfg.intelligence.default_model = env_model
+        cfg.intelligence.model_chat = env_model
 
     return cfg
 

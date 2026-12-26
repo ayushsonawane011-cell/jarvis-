@@ -9,10 +9,12 @@ from pathlib import Path
 _SAMPLE_RATE = 16000
 _CHANNELS = 1
 _CHUNK = 1024
-_SILENCE_THRESHOLD = 500  # RMS below this → silence
-_SILENCE_SECONDS = 1.5  # seconds of silence before auto-stop
-_STARTUP_SILENCE_SECONDS = 5.0  # give up early if speech never begins
+_SILENCE_THRESHOLD = 140  # Baseline floor (calibrated up if room is noisy)
+_SILENCE_SECONDS = 1.6  # seconds of silence before auto-stop
+_STARTUP_SILENCE_SECONDS = 7.0  # wait up to 7s for user to begin speaking
 _MAX_RECORD_SECONDS = 30  # safety ceiling
+_PRE_ROLL_CHUNKS = 6  # keep ~0.38s before speech starts so first syllable isn't clipped
+_CALIBRATION_CHUNKS = 4  # ~0.25s ambient room-noise sampling
 
 
 def _rms(data: bytes) -> float:
@@ -52,9 +54,12 @@ def record_until_silence(
     startup_silence_chunks = max(1, int(startup_silence_seconds * chunks_per_second))
     max_chunks = int(max_seconds * chunks_per_second)
 
+    pre_roll: list[bytes] = []
+    calibration_rms: list[float] = []
     frames: list[bytes] = []
     silence_count = 0
     has_speech = False
+    active_threshold = float(silence_threshold)
 
     with sd.RawInputStream(
         samplerate=sample_rate,
@@ -62,23 +67,63 @@ def record_until_silence(
         dtype="int16",
         blocksize=_CHUNK,
     ) as stream:
-        for _ in range(max_chunks):
+        for idx in range(max_chunks):
             raw, _ = stream.read(_CHUNK)
             data = bytes(raw)
-            frames.append(data)
-
             amplitude = _rms(data)
-            if amplitude > silence_threshold:
+
+            if not has_speech:
+                pre_roll.append(data)
+                if len(pre_roll) > _PRE_ROLL_CHUNKS:
+                    pre_roll.pop(0)
+                if idx < _CALIBRATION_CHUNKS:
+                    calibration_rms.append(amplitude)
+                    if idx == _CALIBRATION_CHUNKS - 1:
+                        noise_floor = sorted(calibration_rms)[len(calibration_rms) // 2]
+                        # Adapt to noisy rooms while keeping quiet mics sensitive.
+                        active_threshold = max(
+                            float(silence_threshold),
+                            min(650.0, noise_floor * 3.5),
+                        )
+                    continue
+
+            if amplitude > active_threshold:
+                if not has_speech:
+                    frames.extend(pre_roll)
+                    pre_roll.clear()
+                else:
+                    frames.append(data)
                 has_speech = True
                 silence_count = 0
-            elif not has_speech and len(frames) >= startup_silence_chunks:
+            elif not has_speech and idx >= startup_silence_chunks:
                 break
             elif has_speech:
+                frames.append(data)
                 silence_count += 1
                 if silence_count >= silence_chunks:
                     break
 
-    return _frames_to_wav(frames, sample_rate)
+    if not has_speech or not frames:
+        return _frames_to_wav([], sample_rate)
+
+    return _frames_to_wav(_normalize_gain(frames), sample_rate)
+
+
+def _normalize_gain(frames: list[bytes], target_peak: int = 24000) -> list[bytes]:
+    """Gently boost quiet microphone captures so Whisper transcribes accurately."""
+    import struct
+
+    pcm = b"".join(frames)
+    n = len(pcm) // 2
+    if n == 0:
+        return frames
+    samples = struct.unpack(f"{n}h", pcm[: n * 2])
+    peak = max((abs(s) for s in samples), default=0)
+    if peak < 100 or peak >= target_peak:
+        return frames
+    gain = min(8.0, target_peak / peak)
+    boosted = [max(-32768, min(32767, int(s * gain))) for s in samples]
+    return [struct.pack(f"{n}h", *boosted)]
 
 
 def _frames_to_wav(frames: list[bytes], sample_rate: int) -> bytes:

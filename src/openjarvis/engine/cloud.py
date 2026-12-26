@@ -1008,8 +1008,10 @@ class CloudEngine(InferenceEngine):
                 content = ""
 
         um = resp.usage_metadata
-        prompt_tokens = getattr(um, "prompt_token_count", 0) if um else 0
-        completion_tokens = getattr(um, "candidates_token_count", 0) if um else 0
+        prompt_tokens = (getattr(um, "prompt_token_count", None) or 0) if um else 0
+        completion_tokens = (
+            (getattr(um, "candidates_token_count", None) or 0) if um else 0
+        )
 
         result: Dict[str, Any] = {
             "content": content,

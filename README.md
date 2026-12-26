@@ -57,6 +57,62 @@ Prefer to read the installer before it runs? See [Review before you run](https:/
 
 Platform-specific notes (WSL2 setup, native-Windows scheduled-task service, desktop prerequisites, manual / contributor install): see the [installation docs](https://open-jarvis.github.io/OpenJarvis/getting-started/install/).
 
+## Personal Desktop Voice Assistant (OpenAI + ElevenLabs)
+
+To run OpenJarvis as a voice-controlled Windows desktop assistant using OpenAI
+GPT models, OpenAI Whisper STT, ElevenLabs TTS, and gated desktop automation:
+
+1. **Install optional voice & desktop-control dependencies** (from the repo root):
+
+   ```powershell
+   uv sync --python 3.12 --extra server
+   uv pip install sounddevice soundfile pyautogui
+   ```
+
+2. **Configure API keys in `.env`** (never committed to git — `.gitignore` ignores `.env`):
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+   Edit `.env` and fill in your real keys:
+
+   ```dotenv
+   # Free-tier option: Google AI Studio (https://aistudio.google.com/apikey)
+   GEMINI_API_KEY=your-gemini-api-key-here
+   # Optional paid option: OpenAI GPT models & Whisper STT
+   # OPENAI_API_KEY=your-openai-api-key-here
+   # Optional override (defaults to gemini-3.5-flash-lite from config.toml)
+   # OPENJARVIS_MODEL=gemini-3.5-flash-lite
+   ELEVENLABS_API_KEY=your-elevenlabs-api-key-here
+   ELEVENLABS_VOICE_ID=7qdUFMklKPaaAVMsBTBt
+   ELEVENLABS_MODEL=eleven_multilingual_v2
+   ```
+
+   OpenJarvis automatically loads `.env` from the current directory, the
+   repository root, or `~/.openjarvis/.env` without overwriting environment
+   variables that are already set.
+
+3. **Run the assistant:**
+
+   ```powershell
+   # Diagnostics
+   .\.venv\Scripts\jarvis.exe doctor
+
+   # Multi-step chat with memory, desktop tools, confirmation gates, and voice I/O
+   .\.venv\Scripts\jarvis.exe chat --voice
+
+   # Or start the FastAPI server (OpenAI-compatible API + /v1/speech endpoints)
+   .\.venv\Scripts\jarvis.exe serve
+   ```
+
+> **Safety & confirmation:** Routine desktop actions via `desktop_control`
+> (opening apps/URLs, mouse, keyboard, screenshots) run automatically for a
+> smooth voice workflow, while genuinely sensitive tools (`shell_exec`,
+> `file_write`, and `channel_send`) still prompt `[y/N]` before executing.
+> Moving the mouse to the top-left corner triggers `pyautogui.FAILSAFE` to
+> abort desktop control immediately.
+
 ## Quick Start
 
 ```bash

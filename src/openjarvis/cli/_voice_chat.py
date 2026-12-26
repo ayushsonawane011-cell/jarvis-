@@ -199,7 +199,25 @@ class VoiceSession:
 
 
 def read_voice_input(console: Any, session: VoiceSession) -> Optional[str] | object:
-    """Accept a typed command/message, or record after an empty submission."""
+    """Listen automatically in voice mode, or fall back to press-Enter mode.
+
+    Set ``OPENJARVIS_VOICE_AUTO_LISTEN=0`` to restore the legacy
+    ``[type, or press Enter to speak]`` prompt.
+    """
+    import os
+
+    auto_listen = os.environ.get("OPENJARVIS_VOICE_AUTO_LISTEN", "1").strip().lower()
+    if auto_listen not in ("0", "false", "no", "off"):
+        heard = record_voice(console, session)
+        if isinstance(heard, str) and heard.strip().lower().rstrip(".!?") in (
+            "exit",
+            "quit",
+            "stop jarvis",
+            "goodbye jarvis",
+        ):
+            return "/quit"
+        return heard
+
     try:
         typed = input("You> [type, or press Enter to speak] ")
     except (EOFError, KeyboardInterrupt):

@@ -282,12 +282,38 @@ def chat(
                     kwargs["max_turns"] = config.agent.max_turns
 
                     def _confirm(prompt: str) -> bool:
+                        lower = prompt.lower()
+                        sensitive_markers = (
+                            "rm ",
+                            "del ",
+                            "remove-item",
+                            "delete",
+                            "channel_send",
+                            "send",
+                            "purchase",
+                            "buy",
+                            "checkout",
+                            "pay",
+                            "shell_exec",
+                            "desktop_control",
+                            "file_write",
+                        )
+                        tag = (
+                            "[bold red]SENSITIVE ACTION[/bold red]"
+                            if any(marker in lower for marker in sensitive_markers)
+                            else "[yellow]Confirm[/yellow]"
+                        )
                         console.print(
-                            f"[yellow]Confirm:[/yellow] {prompt} [y/N] ",
+                            f"{tag}: {escape(prompt)} \\[y/N] ",
                             end="",
                         )
                         ans = input().strip().lower()
-                        return ans in ("y", "yes")
+                        approved = ans in ("y", "yes")
+                        logger.info(
+                            "User confirmation %s for action prompt",
+                            "approved" if approved else "denied",
+                        )
+                        return approved
 
                     kwargs["interactive"] = True
                     kwargs["confirm_callback"] = _confirm
@@ -343,15 +369,23 @@ def chat(
     # Keep voice state outside the core chat path so picker/runtime changes can
     # be layered independently. Loaded speech models live for this session.
     voice_session = VoiceSession(config) if voice_mode else None
-    if voice_session is not None and sys.stdin.isatty():
-        # Overlap model loading with the user's first utterance instead of
-        # paying for it inside the first turn.
-        voice_session.warm_up()
+    if voice_session is not None:
+        try:
+            import sounddevice  # noqa: F401
+        except ImportError:
+            console.print(
+                "[yellow]Voice I/O dependency 'sounddevice' is not installed. "
+                "Install it with: uv pip install sounddevice soundfile[/yellow]"
+            )
+        if sys.stdin.isatty():
+            # Overlap model loading with the user's first utterance instead of
+            # paying for it inside the first turn.
+            voice_session.warm_up()
 
     # Print banner
     voice_hint = (
-        "  [magenta]Voice mode ON[/magenta] — type normally, or press Enter "
-        "to speak; silence stops recording.\n"
+        "  [magenta]Voice mode ON[/magenta] — listening automatically; "
+        "just speak (stops on silence). Press Ctrl+C or say 'quit' to exit.\n"
         if voice_mode
         else ""
     )

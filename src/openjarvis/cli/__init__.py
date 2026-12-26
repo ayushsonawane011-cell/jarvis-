@@ -62,6 +62,11 @@ def cli(ctx: click.Context, verbose: bool, quiet: bool, pick_model_bare: bool) -
     ctx.obj["pick_model_bare"] = pick_model_bare
     setup_logging(verbose=verbose, quiet=quiet)
 
+    if not _DATA_BOUNDARY_BOOTSTRAP:
+        from openjarvis.core.env import load_env_files
+
+        load_env_files()
+
     # Check for updates on interactive commands. The banner is noise in
     # demo recordings of ``jarvis ask --research``, so skip it whenever
     # the research flag is in argv (cheap argv sniff — Click hasn't

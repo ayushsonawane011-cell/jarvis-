@@ -119,7 +119,10 @@ class FasterWhisperBackend(SpeechBackend):
                 with tmp:
                     tmp.write(audio)
 
-                kwargs: dict = {}
+                kwargs: dict = {
+                    "beam_size": 5,
+                    "vad_filter": True,
+                }
                 if language:
                     kwargs["language"] = language
                 # Older supported Faster-Whisper releases lack this keyword.

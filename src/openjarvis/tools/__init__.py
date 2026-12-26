@@ -30,6 +30,7 @@ _BUILTIN_TOOL_MODULES = (
     "http_request",
     "docker_shell_exec",
     "shell_exec",
+    "desktop_control",
     "memory_manage",
     "user_profile_manage",
     "skill_manage",
