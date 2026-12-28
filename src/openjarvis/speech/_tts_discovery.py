@@ -28,7 +28,7 @@ BACKEND_DEFAULT_VOICE = {
     "openai_tts": "onyx",  # deepest OpenAI preset
     "cartesia": "",  # no safe static default; let Cartesia choose
     "elevenlabs": _ELEVENLABS_VOICE_ID,
-    "windows_tts": "",  # use Windows default system voice
+    "windows_tts": "Microsoft Zira Desktop",  # built-in Windows female voice
 }
 
 

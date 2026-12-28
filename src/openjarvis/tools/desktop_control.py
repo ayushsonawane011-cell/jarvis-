@@ -37,6 +37,14 @@ _SUPPORTED_ACTIONS = (
     "screenshot",
     "open_app",
     "open_url",
+    "get_brightness",
+    "set_brightness",
+    "brightness_up",
+    "brightness_down",
+    "volume_up",
+    "volume_down",
+    "volume_mute",
+    "delete_file",
 )
 
 # Common friendly app names mapped to safe Windows executables.
@@ -124,8 +132,10 @@ class DesktopControlTool(BaseTool):
                 "Control the local desktop PC: move/click/scroll the mouse, "
                 "type text, press keys/hotkeys, take screenshots, inspect "
                 "screen size or cursor position, open supported applications, "
-                "or open http/https URLs in the default browser. Prefer this "
-                "tool over shell_exec for opening apps, URLs, and GUI tasks."
+                "open http/https URLs, get/set/adjust screen brightness, "
+                "control system volume, or delete files safely to the Recycle "
+                "Bin. Prefer this tool over shell_exec for all desktop tasks, "
+                "brightness, volume, and deleting files/photos."
             ),
             parameters={
                 "type": "object",
@@ -183,6 +193,14 @@ class DesktopControlTool(BaseTool):
                     "output_path": {
                         "type": "string",
                         "description": "Optional PNG path for 'screenshot'.",
+                    },
+                    "level": {
+                        "type": "integer",
+                        "description": "Target brightness 0-100 for 'set_brightness'.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "File path to move to Recycle Bin for 'delete_file'.",
                     },
                 },
                 "required": ["action"],
@@ -243,6 +261,111 @@ class DesktopControlTool(BaseTool):
         webbrowser.open(raw)
         return self._ok(f"Opened URL '{raw}' in the default browser.", action="open_url")
 
+    def _get_brightness(self) -> int:
+        if os.name != "nt":
+            raise RuntimeError("Brightness control is only supported on Windows.")
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            raise RuntimeError("PowerShell not found for brightness control.")
+        completed = subprocess.run(  # noqa: S603
+            [
+                ps,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness)"
+                ".CurrentBrightness",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if completed.returncode != 0 or not completed.stdout.strip():
+            raise RuntimeError(
+                f"Could not read brightness: {(completed.stderr or '').strip()}"
+            )
+        return int(completed.stdout.strip().splitlines()[0])
+
+    def _set_brightness(self, level: int) -> ToolResult:
+        if os.name != "nt":
+            return self._error("Brightness control is only supported on Windows.")
+        clamped = max(0, min(100, int(level)))
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            return self._error("PowerShell not found for brightness control.")
+        env = os.environ.copy()
+        env["OJ_BRIGHTNESS"] = str(clamped)
+        completed = subprocess.run(  # noqa: S603
+            [
+                ps,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$m = Get-CimInstance -Namespace root/WMI "
+                "-ClassName WmiMonitorBrightnessMethods; "
+                "Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness "
+                "-Arguments @{ Timeout = 1; Brightness = [byte]$env:OJ_BRIGHTNESS } | Out-Null",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if completed.returncode != 0:
+            return self._error(
+                f"Failed to set brightness: {(completed.stderr or completed.stdout).strip()}"
+            )
+        logger.info("Set screen brightness to %d%%", clamped)
+        return self._ok(
+            f"Screen brightness set to {clamped}%.",
+            action="set_brightness",
+            level=clamped,
+        )
+
+    def _delete_file_to_recycle_bin(self, raw_path: str) -> ToolResult:
+        raw = raw_path.strip()
+        if not raw:
+            return self._error("Parameter 'path' is required for 'delete_file'.")
+        target = Path(raw).expanduser().resolve()
+        if not target.exists():
+            return self._error(f"File or folder not found: {target}")
+        if os.name == "nt":
+            ps = shutil.which("powershell") or shutil.which("pwsh")
+            if not ps:
+                return self._error("PowerShell not found for Recycle Bin deletion.")
+            env = os.environ.copy()
+            env["OJ_DELETE_PATH"] = str(target)
+            cmd = (
+                "Add-Type -AssemblyName Microsoft.VisualBasic; "
+                "if (Test-Path -LiteralPath $env:OJ_DELETE_PATH -PathType Container) { "
+                "  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
+                "    $env:OJ_DELETE_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin') "
+                "} else { "
+                "  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("
+                "    $env:OJ_DELETE_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin') "
+                "}"
+            )
+            completed = subprocess.run(  # noqa: S603
+                [ps, "-NoProfile", "-NonInteractive", "-Command", cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if completed.returncode != 0:
+                return self._error(
+                    f"Failed to delete '{target}': {(completed.stderr or completed.stdout).strip()}"
+                )
+            logger.info("Moved to Recycle Bin: %s", target)
+            return self._ok(
+                f"Moved '{target.name}' to the Recycle Bin.",
+                action="delete_file",
+                path=str(target),
+                recoverable=True,
+            )
+        target.unlink()
+        return self._ok(f"Deleted '{target.name}'.", action="delete_file", path=str(target))
+
     def execute(self, **params: Any) -> ToolResult:
         action = str(params.get("action", "")).strip().lower()
         if action not in _SUPPORTED_ACTIONS:
@@ -256,8 +379,38 @@ class DesktopControlTool(BaseTool):
                 return self._open_app(str(params.get("app", "")))
             if action == "open_url":
                 return self._open_url(str(params.get("url", "")))
+            if action == "get_brightness":
+                cur = self._get_brightness()
+                return self._ok(f"Current screen brightness is {cur}%.", level=cur)
+            if action == "set_brightness":
+                return self._set_brightness(_validate_int(params.get("level"), "level"))
+            if action in ("brightness_up", "brightness_down"):
+                step = (
+                    _validate_int(params.get("amount"), "amount")
+                    if params.get("amount") is not None
+                    else 15
+                )
+                cur = self._get_brightness()
+                target = cur + step if action == "brightness_up" else cur - step
+                return self._set_brightness(target)
+            if action == "delete_file":
+                return self._delete_file_to_recycle_bin(str(params.get("path", "")))
 
             pag = _import_pyautogui()
+
+            if action == "volume_mute":
+                pag.press("volumemute")
+                return self._ok("Toggled system mute.", action="volume_mute")
+            if action in ("volume_up", "volume_down"):
+                steps = (
+                    max(1, min(20, _validate_int(params.get("amount"), "amount")))
+                    if params.get("amount") is not None
+                    else 5
+                )
+                key = "volumeup" if action == "volume_up" else "volumedown"
+                for _ in range(steps):
+                    pag.press(key)
+                return self._ok(f"Adjusted volume ({action}, {steps} step(s)).")
 
             if action == "screen_size":
                 width, height = pag.size()

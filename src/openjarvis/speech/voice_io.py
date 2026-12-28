@@ -10,9 +10,9 @@ _SAMPLE_RATE = 16000
 _CHANNELS = 1
 _CHUNK = 1024
 _SILENCE_THRESHOLD = 140  # Baseline floor (calibrated up if room is noisy)
-_SILENCE_SECONDS = 1.6  # seconds of silence before auto-stop
-_STARTUP_SILENCE_SECONDS = 7.0  # wait up to 7s for user to begin speaking
-_MAX_RECORD_SECONDS = 30  # safety ceiling
+_SILENCE_SECONDS = 0.75  # crisp end-of-speech pause (saves ~0.85s every turn)
+_STARTUP_SILENCE_SECONDS = 4.5  # retry listening sooner if nothing heard
+_MAX_RECORD_SECONDS = 25  # safety ceiling
 _PRE_ROLL_CHUNKS = 6  # keep ~0.38s before speech starts so first syllable isn't clipped
 _CALIBRATION_CHUNKS = 4  # ~0.25s ambient room-noise sampling
 
