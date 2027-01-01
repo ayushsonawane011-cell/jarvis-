@@ -120,12 +120,23 @@ class FasterWhisperBackend(SpeechBackend):
                     tmp.write(audio)
 
                 kwargs: dict = {
-                    "beam_size": 1,
+                    "beam_size": 2,
                     "vad_filter": True,
                     "condition_on_previous_text": False,
                 }
                 if language:
                     kwargs["language"] = language
+                prompt_hint = os.environ.get(
+                    "OPENJARVIS_STT_PROMPT",
+                    (
+                        "Indian English voice commands for Jarvis desktop assistant: "
+                        "open Chrome, open YouTube, open WhatsApp, decrease brightness, "
+                        "increase volume, mute, take a screenshot, search on Google, "
+                        "play song on YouTube, delete file, what time is it."
+                    ),
+                ).strip()
+                if prompt_hint and "initial_prompt" in signature(model.transcribe).parameters:
+                    kwargs["initial_prompt"] = prompt_hint
                 # Older supported Faster-Whisper releases lack this keyword.
                 if hotwords and "hotwords" in signature(model.transcribe).parameters:
                     # A vocabulary hint fixes names Whisper otherwise

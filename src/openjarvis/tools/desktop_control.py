@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any, List
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -45,6 +48,14 @@ _SUPPORTED_ACTIONS = (
     "volume_down",
     "volume_mute",
     "delete_file",
+    "list_windows",
+    "focus_window",
+    "close_app",
+    "play_youtube",
+    "media_key",
+    "whatsapp_send",
+    "whatsapp_open_chat",
+    "write_and_open",
 )
 
 # Common friendly app names mapped to safe Windows executables.
@@ -72,6 +83,8 @@ _WINDOWS_APP_ALIASES: dict[str, str] = {
     "powerpoint": "powerpnt.exe",
     "outlook": "outlook.exe",
     "store": "ms-windows-store:",
+    "whatsapp": "whatsapp:",
+    "spotify": "spotify:",
 }
 
 
@@ -131,11 +144,14 @@ class DesktopControlTool(BaseTool):
             description=(
                 "Control the local desktop PC: move/click/scroll the mouse, "
                 "type text, press keys/hotkeys, take screenshots, inspect "
-                "screen size or cursor position, open supported applications, "
-                "open http/https URLs, get/set/adjust screen brightness, "
-                "control system volume, or delete files safely to the Recycle "
-                "Bin. Prefer this tool over shell_exec for all desktop tasks, "
-                "brightness, volume, and deleting files/photos."
+                "screen size or cursor position, list/focus/close open app "
+                "windows, open apps/URLs, auto-play YouTube videos "
+                "(play_youtube), press media playback keys (media_key), "
+                "send/open WhatsApp chats (whatsapp_send, whatsapp_open_chat), "
+                "save a script/note/draft and open it immediately in Notepad "
+                "(write_and_open), control brightness and volume, or delete "
+                "files to the Recycle Bin. Prefer this tool over shell_exec "
+                "for all desktop, app, video, writing, and WhatsApp tasks."
             ),
             parameters={
                 "type": "object",
@@ -201,6 +217,35 @@ class DesktopControlTool(BaseTool):
                     "path": {
                         "type": "string",
                         "description": "File path to move to Recycle Bin for 'delete_file'.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Window title keyword for 'focus_window' or 'close_app'.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Video/song title to auto-play on YouTube for 'play_youtube'.",
+                    },
+                    "media": {
+                        "type": "string",
+                        "enum": ["play_pause", "next", "prev", "stop"],
+                        "description": "Playback key for 'media_key'.",
+                    },
+                    "contact": {
+                        "type": "string",
+                        "description": "Contact or group name for 'whatsapp_send' / 'whatsapp_open_chat'.",
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message text to send for 'whatsapp_send'.",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "File name for 'write_and_open' (e.g. 'intro_reel.txt').",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Text content to write and open in Notepad for 'write_and_open'.",
                     },
                 },
                 "required": ["action"],
@@ -366,6 +411,177 @@ class DesktopControlTool(BaseTool):
         target.unlink()
         return self._ok(f"Deleted '{target.name}'.", action="delete_file", path=str(target))
 
+    def _list_windows(self) -> List[str]:
+        import pygetwindow as gw
+
+        titles = []
+        seen = set()
+        for win in gw.getAllWindows():
+            t = (win.title or "").strip()
+            if t and t not in seen:
+                seen.add(t)
+                titles.append(t)
+        return titles
+
+    def _find_window(self, keyword: str) -> Any:
+        import pygetwindow as gw
+
+        needle = keyword.strip().lower()
+        if not needle:
+            return None
+        matches = [
+            w for w in gw.getAllWindows() if needle in (w.title or "").lower()
+        ]
+        return matches[0] if matches else None
+
+    def _focus_window(self, title: str) -> ToolResult:
+        raw = title.strip()
+        if not raw:
+            return self._error("Parameter 'title' is required for 'focus_window'.")
+        win = self._find_window(raw)
+        if win is None:
+            return self._error(f"No open window matching '{raw}'.")
+        try:
+            if getattr(win, "isMinimized", False):
+                win.restore()
+            win.activate()
+        except Exception as exc:
+            return self._error(f"Could not focus '{win.title}': {exc}")
+        logger.info("Focused window: %s", win.title)
+        return self._ok(f"Switched to '{win.title}'.", action="focus_window", title=win.title)
+
+    def _close_app(self, title: str) -> ToolResult:
+        raw = title.strip()
+        if not raw:
+            return self._error("Parameter 'title' or 'app' is required for 'close_app'.")
+        win = self._find_window(raw)
+        if win is None:
+            return self._error(f"No open window matching '{raw}'.")
+        win_title = win.title
+        try:
+            win.close()
+        except Exception as exc:
+            return self._error(f"Could not close '{win_title}': {exc}")
+        logger.info("Closed window: %s", win_title)
+        return self._ok(f"Closed '{win_title}'.", action="close_app", title=win_title)
+
+    def _play_youtube(self, query: str) -> ToolResult:
+        raw = query.strip()
+        if not raw:
+            return self._error("Parameter 'query' is required for 'play_youtube'.")
+        search_url = f"https://www.youtube.com/results?search_query={quote_plus(raw)}"
+        video_url = search_url
+        try:
+            req = urllib.request.Request(
+                search_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+                    )
+                },
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:  # noqa: S310
+                html = resp.read().decode("utf-8", errors="ignore")
+            m = re.search(r'"videoId":"([a-zA-Z0-9_-]{11})"', html)
+            if m:
+                video_url = f"https://www.youtube.com/watch?v={m.group(1)}"
+        except Exception as exc:
+            logger.debug("YouTube videoId lookup failed, falling back to search: %s", exc)
+
+        webbrowser.open(video_url)
+        logger.info("Playing YouTube video for %r: %s", raw, video_url)
+        return self._ok(
+            f"Playing {raw} on YouTube."
+            if "watch?v=" in video_url
+            else f"Opened YouTube search for {raw}.",
+            action="play_youtube",
+            url=video_url,
+        )
+
+    def _whatsapp_open_and_navigate(self, contact: str) -> tuple[bool, str]:
+        import pyperclip
+
+        pag = _import_pyautogui()
+        win = self._find_window("whatsapp")
+        if win is not None:
+            try:
+                if getattr(win, "isMinimized", False):
+                    win.restore()
+                win.activate()
+                time.sleep(0.5)
+            except Exception:
+                pass
+        else:
+            webbrowser.open("https://web.whatsapp.com")
+            time.sleep(5.0)
+
+        # Jump straight to WhatsApp Web/Desktop search box.
+        pag.hotkey("ctrl", "alt", "/")
+        time.sleep(0.35)
+        pag.hotkey("ctrl", "a")
+        pyperclip.copy(contact)
+        pag.hotkey("ctrl", "v")
+        time.sleep(0.85)
+        pag.press("down")
+        time.sleep(0.15)
+        pag.press("enter")
+        time.sleep(0.45)
+        return True, contact
+
+    def _whatsapp_send(self, contact: str, message: str = "") -> ToolResult:
+        raw_contact = contact.strip()
+        if not raw_contact:
+            return self._error("Parameter 'contact' is required for WhatsApp actions.")
+        import pyperclip
+
+        pag = _import_pyautogui()
+        self._whatsapp_open_and_navigate(raw_contact)
+        if message.strip():
+            pyperclip.copy(message.strip())
+            pag.hotkey("ctrl", "v")
+            time.sleep(0.2)
+            pag.press("enter")
+            logger.info("Sent WhatsApp message to %r", raw_contact)
+            return self._ok(
+                f"Sent WhatsApp message to {raw_contact}.",
+                action="whatsapp_send",
+                contact=raw_contact,
+            )
+        logger.info("Opened WhatsApp chat for %r", raw_contact)
+        return self._ok(
+            f"Opened WhatsApp chat with {raw_contact}.",
+            action="whatsapp_open_chat",
+            contact=raw_contact,
+        )
+
+    def _write_and_open(self, filename: str, content: str) -> ToolResult:
+        if not content.strip():
+            return self._error("Parameter 'content' is required for 'write_and_open'.")
+        raw_name = (filename or "jarvis_note.txt").strip()
+        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", Path(raw_name).name).strip(" ._")
+        if not safe_name:
+            safe_name = "jarvis_note.txt"
+        if "." not in safe_name:
+            safe_name += ".txt"
+
+        onedrive_desktop = Path.home() / "OneDrive" / "Desktop"
+        desktop_dir = onedrive_desktop if onedrive_desktop.is_dir() else (Path.home() / "Desktop")
+        notes_dir = desktop_dir / "Jarvis_Notes"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        out_path = notes_dir / safe_name
+        out_path.write_text(content, encoding="utf-8")
+
+        if os.name == "nt":
+            subprocess.Popen(["notepad.exe", str(out_path)], shell=False)  # noqa: S603
+        logger.info("Saved and opened note: %s", out_path)
+        return self._ok(
+            f"Saved {safe_name} and opened it on your screen.",
+            action="write_and_open",
+            path=str(out_path),
+            filename=safe_name,
+        )
+
     def execute(self, **params: Any) -> ToolResult:
         action = str(params.get("action", "")).strip().lower()
         if action not in _SUPPORTED_ACTIONS:
@@ -379,6 +595,33 @@ class DesktopControlTool(BaseTool):
                 return self._open_app(str(params.get("app", "")))
             if action == "open_url":
                 return self._open_url(str(params.get("url", "")))
+            if action == "list_windows":
+                wins = self._list_windows()
+                return self._ok(
+                    f"Open windows ({len(wins)}): " + ", ".join(wins[:20]),
+                    windows=wins,
+                )
+            if action == "focus_window":
+                return self._focus_window(
+                    str(params.get("title") or params.get("app") or "")
+                )
+            if action == "close_app":
+                return self._close_app(
+                    str(params.get("title") or params.get("app") or "")
+                )
+            if action == "play_youtube":
+                return self._play_youtube(str(params.get("query") or params.get("text") or ""))
+            if action == "whatsapp_open_chat":
+                return self._whatsapp_send(str(params.get("contact", "")), "")
+            if action == "whatsapp_send":
+                return self._whatsapp_send(
+                    str(params.get("contact", "")), str(params.get("message", ""))
+                )
+            if action == "write_and_open":
+                return self._write_and_open(
+                    str(params.get("filename", "")),
+                    str(params.get("content", "")),
+                )
             if action == "get_brightness":
                 cur = self._get_brightness()
                 return self._ok(f"Current screen brightness is {cur}%.", level=cur)
@@ -397,6 +640,21 @@ class DesktopControlTool(BaseTool):
                 return self._delete_file_to_recycle_bin(str(params.get("path", "")))
 
             pag = _import_pyautogui()
+
+            if action == "media_key":
+                key_map = {
+                    "play_pause": "playpause",
+                    "next": "nexttrack",
+                    "prev": "prevtrack",
+                    "stop": "stop",
+                }
+                media = str(params.get("media", "play_pause")).lower()
+                if media not in key_map:
+                    return self._error(
+                        "Parameter 'media' must be play_pause, next, prev, or stop."
+                    )
+                pag.press(key_map[media])
+                return self._ok(f"Pressed media key {media}.", action="media_key", media=media)
 
             if action == "volume_mute":
                 pag.press("volumemute")
