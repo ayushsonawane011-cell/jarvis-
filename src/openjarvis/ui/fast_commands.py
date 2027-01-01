@@ -13,7 +13,7 @@ import re
 from typing import Optional
 from urllib.parse import quote_plus
 
-from openjarvis.tools.desktop_control import DesktopControlTool
+from openjarvis.tools.desktop_control import DesktopControlTool, get_active_site
 
 _APP_MAP = {
     "chrome": "chrome",
@@ -67,6 +67,46 @@ _SITE_MAP = {
     "chat gpt": "https://chatgpt.com",
     "spotify": "https://open.spotify.com",
     "netflix": "https://www.netflix.com",
+}
+
+
+_SITE_SUBPAGES: dict[str, dict[str, str]] = {
+    "instagram": {
+        "reels": "https://www.instagram.com/reels/",
+        "reel": "https://www.instagram.com/reels/",
+        "explore": "https://www.instagram.com/explore/",
+        "messages": "https://www.instagram.com/direct/inbox/",
+        "dm": "https://www.instagram.com/direct/inbox/",
+        "dms": "https://www.instagram.com/direct/inbox/",
+        "home": "https://www.instagram.com/",
+        "notifications": "https://www.instagram.com/",
+    },
+    "youtube": {
+        "shorts": "https://www.youtube.com/shorts/",
+        "short": "https://www.youtube.com/shorts/",
+        "subscriptions": "https://www.youtube.com/feed/subscriptions",
+        "history": "https://www.youtube.com/feed/history",
+        "liked": "https://www.youtube.com/playlist?list=LL",
+        "liked videos": "https://www.youtube.com/playlist?list=LL",
+        "home": "https://www.youtube.com/",
+    },
+    "x": {
+        "messages": "https://x.com/messages",
+        "explore": "https://x.com/explore",
+        "notifications": "https://x.com/notifications",
+        "home": "https://x.com/home",
+    },
+    "github": {
+        "notifications": "https://github.com/notifications",
+        "home": "https://github.com/",
+    },
+}
+
+_GLOBAL_SUBPAGES: dict[str, tuple[str, str]] = {
+    "reels": ("instagram", "https://www.instagram.com/reels/"),
+    "reel": ("instagram", "https://www.instagram.com/reels/"),
+    "shorts": ("youtube", "https://www.youtube.com/shorts/"),
+    "short": ("youtube", "https://www.youtube.com/shorts/"),
 }
 
 
@@ -157,15 +197,27 @@ def try_fast_command(user_text: str, dc: DesktopControlTool) -> Optional[str]:
         dc.execute(action="media_key", media="prev")
         return "Going to previous."
 
-    # --- WhatsApp quick send / open chat ---
+    # --- WhatsApp quick voice / video call ---
     m = re.match(
-        r"^(?:send\s+(?:a\s+)?(?:whatsapp|whats app|what's app)\s+(?:message\s+)?to|message|msg|text)\s+(.+?)\s+(?:on\s+(?:whatsapp|whats app|what's app)\s+)?(?:saying|that|message|:)\s+(.+)$",
+        r"^(?:make\s+(?:a\s+)?)?(video\s+)?(?:voice\s+)?call\s+(.+?)\s+(?:on|via|in)\s+(?:whatsapp|whats app|what's app)$",
         cmd,
     )
     if m:
-        contact, message = m.group(1).strip(), m.group(2).strip()
-        res = dc.execute(action="whatsapp_send", contact=contact, message=message)
+        is_video = bool(m.group(1))
+        contact = m.group(2).strip()
+        res = dc.execute(action="whatsapp_call", contact=contact, video=is_video)
         return res.content
+    m = re.match(
+        r"^(?:whatsapp|whats app|what's app)\s+(video\s+)?(?:voice\s+)?call\s+(.+)$",
+        cmd,
+    )
+    if m:
+        is_video = bool(m.group(1))
+        contact = m.group(2).strip()
+        res = dc.execute(action="whatsapp_call", contact=contact, video=is_video)
+        return res.content
+
+    # --- WhatsApp quick open chat (sending messages routes to LLM + confirmation) ---
     m = re.match(
         r"^(?:open|chat(?:\s+with)?)\s+(.+?)\s+(?:on|in)\s+(?:whatsapp|whats app|what's app)$",
         cmd,
@@ -210,6 +262,40 @@ def try_fast_command(user_text: str, dc: DesktopControlTool) -> Optional[str]:
             url = f"https://www.google.com/search?q={quote_plus(query)}"
             dc.execute(action="open_url", url=url)
             return f"Searching Google for {query}."
+
+    # --- Browser in-tab navigation (back, forward, refresh, next/prev reel) ---
+    if re.fullmatch(r"(?:go )?back", cmd):
+        dc.execute(action="hotkey", keys=["alt", "left"])
+        return "Going back."
+    if re.fullmatch(r"(?:go )?forward", cmd):
+        dc.execute(action="hotkey", keys=["alt", "right"])
+        return "Going forward."
+    if re.fullmatch(r"(?:refresh|reload)(?: the)?(?: page| tab)?", cmd):
+        dc.execute(action="hotkey", keys=["ctrl", "r"])
+        return "Refreshed."
+    if re.fullmatch(r"(?:next|swipe down|scroll down)(?: reel| short)?", cmd):
+        dc.execute(action="press_key", key="down")
+        return "Next."
+    if re.fullmatch(r"(?:previous|prev|swipe up|scroll up)(?: reel| short)?", cmd):
+        dc.execute(action="press_key", key="up")
+        return "Previous."
+
+    # --- Same-tab follow-ups (e.g. "open instagram" -> "open reels") ---
+    active_site = get_active_site()
+    m_sub = re.match(
+        r"^(?:open|go to|show|switch to|view)?\s*(?:the\s+)?(reels?|shorts?|explore|messages|dms?|subscriptions|history|liked videos|liked|notifications|home)$",
+        cmd,
+    )
+    if m_sub:
+        section = m_sub.group(1).strip()
+        if active_site in _SITE_SUBPAGES and section in _SITE_SUBPAGES[active_site]:
+            target_url = _SITE_SUBPAGES[active_site][section]
+            dc.execute(action="navigate_same_tab", url=target_url)
+            return f"Opening {section} in the same tab."
+        if section in _GLOBAL_SUBPAGES:
+            site_name, target_url = _GLOBAL_SUBPAGES[section]
+            dc.execute(action="open_url", url=target_url, same_tab=(active_site == site_name))
+            return f"Opening {section}."
 
     # --- Open app or website ---
     m = re.match(r"^(?:open|launch|start|switch on|turn on)\s+(?:the\s+)?(.+)$", cmd)

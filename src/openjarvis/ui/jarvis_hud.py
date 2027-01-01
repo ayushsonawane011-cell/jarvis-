@@ -432,10 +432,27 @@ class JarvisHUD:
         self._confirm_event.set()
 
     def _ask_confirmation(self, prompt: str) -> bool:
-        """Auto-approve local PC commands when OPENJARVIS_AUTO_APPROVE=1 (default)."""
+        """Auto-approve safe local actions; always confirm high-stakes actions."""
+        lower = prompt.lower()
+        high_stakes = any(
+            marker in lower
+            for marker in (
+                "channel_send",
+                "whatsapp_send",
+                "delete_file",
+                "remove-item",
+                "rm ",
+                "del ",
+                "format ",
+                "password",
+                "payment",
+                "checkout",
+                "purchase",
+            )
+        )
         auto = os.environ.get("OPENJARVIS_AUTO_APPROVE", "1").strip().lower()
-        if auto not in ("0", "false", "no", "off") and "channel_send" not in prompt.lower():
-            logger.info("Auto-approved action: %s", prompt)
+        if auto not in ("0", "false", "no", "off") and not high_stakes:
+            logger.info("Auto-approved safe action: %s", prompt)
             short = prompt if len(prompt) <= 84 else prompt[:81] + "..."
             self._post("state", ("THINKING", short))
             return True

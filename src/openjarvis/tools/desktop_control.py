@@ -26,6 +26,41 @@ from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 logger = logging.getLogger(__name__)
 
+# Remember the most recently opened website across calls/instances so follow-up
+# commands like "open reels" navigate inside the SAME open browser tab.
+_ACTIVE_SITE: str = ""
+_BROWSER_KEYWORDS = ("chrome", "edge", "brave", "firefox", "opera")
+
+_SITE_HOSTS = {
+    "instagram": "instagram.com",
+    "youtube": "youtube.com",
+    "whatsapp": "web.whatsapp.com",
+    "google": "google.com",
+    "github": "github.com",
+    "gmail": "mail.google.com",
+    "reddit": "reddit.com",
+    "x": "x.com",
+    "spotify": "open.spotify.com",
+    "netflix": "netflix.com",
+}
+
+
+def _detect_site_from_url(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    for name, domain in _SITE_HOSTS.items():
+        if domain in host:
+            return name
+    return ""
+
+
+def get_active_site() -> str:
+    return _ACTIVE_SITE
+
+
+def set_active_site(site: str) -> None:
+    global _ACTIVE_SITE
+    _ACTIVE_SITE = site.strip().lower()
+
 _SUPPORTED_ACTIONS = (
     "screen_size",
     "cursor_position",
@@ -55,7 +90,9 @@ _SUPPORTED_ACTIONS = (
     "media_key",
     "whatsapp_send",
     "whatsapp_open_chat",
+    "whatsapp_call",
     "write_and_open",
+    "navigate_same_tab",
 )
 
 # Common friendly app names mapped to safe Windows executables.
@@ -148,10 +185,14 @@ class DesktopControlTool(BaseTool):
                 "windows, open apps/URLs, auto-play YouTube videos "
                 "(play_youtube), press media playback keys (media_key), "
                 "send/open WhatsApp chats (whatsapp_send, whatsapp_open_chat), "
+                "place WhatsApp Desktop voice or video calls (whatsapp_call), "
                 "save a script/note/draft and open it immediately in Notepad "
-                "(write_and_open), control brightness and volume, or delete "
-                "files to the Recycle Bin. Prefer this tool over shell_exec "
-                "for all desktop, app, video, writing, and WhatsApp tasks."
+                "(write_and_open), navigate inside the current browser tab "
+                "without opening a new tab (navigate_same_tab or open_url with "
+                "same_tab=true), control brightness and volume, or delete "
+                "files to the Recycle Bin. Always use same_tab=true or "
+                "navigate_same_tab when continuing on an already open site "
+                "(e.g. after opening Instagram, open reels in the same tab)."
             ),
             parameters={
                 "type": "object",
@@ -247,6 +288,17 @@ class DesktopControlTool(BaseTool):
                         "type": "string",
                         "description": "Text content to write and open in Notepad for 'write_and_open'.",
                     },
+                    "same_tab": {
+                        "type": "boolean",
+                        "description": (
+                            "If true, navigate inside the already-open browser tab "
+                            "(Ctrl+L) instead of opening a new tab."
+                        ),
+                    },
+                    "video": {
+                        "type": "boolean",
+                        "description": "If true, place a video call for 'whatsapp_call' (default: voice call).",
+                    },
                 },
                 "required": ["action"],
             },
@@ -297,11 +349,81 @@ class DesktopControlTool(BaseTool):
         subprocess.Popen([exe], shell=False)  # noqa: S603
         return self._ok(f"Launched application '{raw}'.", action="open_app", app=exe)
 
-    def _open_url(self, url: str) -> ToolResult:
+    def _find_browser_window(self) -> Any:
+        import pygetwindow as gw
+
+        active_site = get_active_site()
+        windows = list(gw.getAllWindows())
+        # Prefer a browser window whose title already mentions the active site.
+        if active_site:
+            for win in windows:
+                title = (win.title or "").lower()
+                if active_site in title and any(b in title for b in _BROWSER_KEYWORDS):
+                    return win
+        for win in windows:
+            title = (win.title or "").lower()
+            if any(b in title for b in _BROWSER_KEYWORDS):
+                return win
+        return None
+
+    def _navigate_same_tab(self, url: str) -> ToolResult:
+        """Navigate the active browser tab via Ctrl+L (never opens a new tab)."""
         raw = url.strip()
         parsed = urlparse(raw)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return self._error("Parameter 'url' must be a valid http or https URL.")
+
+        site = _detect_site_from_url(raw)
+        if site:
+            set_active_site(site)
+
+        win = self._find_browser_window()
+        if win is None:
+            webbrowser.open(raw)
+            logger.info("No browser window open; launched new tab: %s", raw)
+            return self._ok(
+                f"Opened {raw} in browser.", action="navigate_same_tab", url=raw
+            )
+
+        import pyperclip
+
+        pag = _import_pyautogui()
+        try:
+            if getattr(win, "isMinimized", False):
+                win.restore()
+            win.activate()
+            time.sleep(0.35)
+        except Exception:
+            pass
+
+        pag.hotkey("ctrl", "l")
+        time.sleep(0.18)
+        pyperclip.copy(raw)
+        pag.hotkey("ctrl", "v")
+        time.sleep(0.12)
+        pag.press("enter")
+        logger.info("Navigated current tab to %s", raw)
+        return self._ok(
+            f"Navigated same tab to {raw}.",
+            action="navigate_same_tab",
+            url=raw,
+            same_tab=True,
+        )
+
+    def _open_url(self, url: str, *, same_tab: bool = False) -> ToolResult:
+        raw = url.strip()
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return self._error("Parameter 'url' must be a valid http or https URL.")
+
+        site = _detect_site_from_url(raw)
+        # If the caller explicitly asked for same_tab, OR we are already on the
+        # same site (e.g. Instagram -> Instagram Reels), reuse the current tab!
+        if same_tab or (site and site == get_active_site()):
+            return self._navigate_same_tab(raw)
+
+        if site:
+            set_active_site(site)
         logger.info("Opening URL in default browser: %s", raw)
         webbrowser.open(raw)
         return self._ok(f"Opened URL '{raw}' in the default browser.", action="open_url")
@@ -489,7 +611,11 @@ class DesktopControlTool(BaseTool):
         except Exception as exc:
             logger.debug("YouTube videoId lookup failed, falling back to search: %s", exc)
 
-        webbrowser.open(video_url)
+        if get_active_site() == "youtube":
+            self._navigate_same_tab(video_url)
+        else:
+            set_active_site("youtube")
+            webbrowser.open(video_url)
         logger.info("Playing YouTube video for %r: %s", raw, video_url)
         return self._ok(
             f"Playing {raw} on YouTube."
@@ -499,7 +625,7 @@ class DesktopControlTool(BaseTool):
             url=video_url,
         )
 
-    def _whatsapp_open_and_navigate(self, contact: str) -> tuple[bool, str]:
+    def _whatsapp_open_and_navigate(self, contact: str, *, prefer_desktop: bool = False) -> tuple[bool, str]:
         import pyperclip
 
         pag = _import_pyautogui()
@@ -512,22 +638,127 @@ class DesktopControlTool(BaseTool):
                 time.sleep(0.5)
             except Exception:
                 pass
+        elif prefer_desktop and os.name == "nt":
+            os.startfile("whatsapp:")  # type: ignore[attr-defined]  # noqa: S606
+            for _ in range(16):
+                time.sleep(0.5)
+                win = self._find_window("whatsapp")
+                if win is not None:
+                    try:
+                        win.activate()
+                    except Exception:
+                        pass
+                    time.sleep(0.8)
+                    break
         else:
             webbrowser.open("https://web.whatsapp.com")
             time.sleep(5.0)
 
-        # Jump straight to WhatsApp Web/Desktop search box.
-        pag.hotkey("ctrl", "alt", "/")
+        # Ctrl+F focuses Search in WhatsApp Desktop; Ctrl+Alt+/ also works on Web.
+        if prefer_desktop:
+            pag.hotkey("ctrl", "f")
+        else:
+            pag.hotkey("ctrl", "alt", "/")
         time.sleep(0.35)
         pag.hotkey("ctrl", "a")
         pyperclip.copy(contact)
         pag.hotkey("ctrl", "v")
-        time.sleep(0.85)
+        time.sleep(0.9)
         pag.press("down")
         time.sleep(0.15)
         pag.press("enter")
-        time.sleep(0.45)
+        time.sleep(0.55)
         return True, contact
+
+    def _click_whatsapp_call_button(self, *, video: bool = False) -> bool:
+        """Click WhatsApp Desktop's Voice/Video call button via Windows UIA."""
+        if os.name != "nt":
+            return False
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            return False
+        env = os.environ.copy()
+        env["OJ_WA_CALL_NAME"] = "Video call" if video else "Voice call"
+        script = (
+            "Add-Type -AssemblyName UIAutomationClient; "
+            "$root = [System.Windows.Automation.AutomationElement]::RootElement; "
+            "$waCond = New-Object System.Windows.Automation.PropertyCondition("
+            "  [System.Windows.Automation.AutomationElement]::NameProperty, 'WhatsApp'); "
+            "$wa = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $waCond); "
+            "if (-not $wa) { exit 2 } "
+            "$btnCond = New-Object System.Windows.Automation.AndCondition("
+            "  (New-Object System.Windows.Automation.PropertyCondition("
+            "    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
+            "    [System.Windows.Automation.ControlType]::Button)), "
+            "  (New-Object System.Windows.Automation.PropertyCondition("
+            "    [System.Windows.Automation.AutomationElement]::NameProperty,"
+            "    $env:OJ_WA_CALL_NAME))); "
+            "$btn = $wa.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $btnCond); "
+            "if (-not $btn) { exit 3 } "
+            "$inv = $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); "
+            "$inv.Invoke(); "
+            "Write-Output 'CALLED'"
+        )
+        try:
+            res = subprocess.run(  # noqa: S603
+                [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            return res.returncode == 0 and "CALLED" in (res.stdout or "")
+        except Exception as exc:
+            logger.debug("UIA WhatsApp call button lookup failed: %s", exc)
+            return False
+
+    def _whatsapp_call(self, contact: str, *, video: bool = False) -> ToolResult:
+        raw_contact = contact.strip()
+        if not raw_contact:
+            return self._error("Parameter 'contact' is required for 'whatsapp_call'.")
+        if os.name != "nt":
+            return self._error("WhatsApp voice calls require WhatsApp Desktop on Windows.")
+
+        self._whatsapp_open_and_navigate(raw_contact, prefer_desktop=True)
+        kind = "video" if video else "voice"
+        if self._click_whatsapp_call_button(video=video):
+            logger.info("Initiated WhatsApp %s call to %r via UIA", kind, raw_contact)
+            return self._ok(
+                f"Calling {raw_contact} on WhatsApp ({kind} call).",
+                action="whatsapp_call",
+                contact=raw_contact,
+                video=video,
+            )
+
+        # Fallback: click the standard top-right call icon inside the WhatsApp window.
+        win = self._find_window("whatsapp")
+        if win is not None:
+            try:
+                pag = _import_pyautogui()
+                x_offset = 172 if video else 128
+                click_x = win.left + win.width - x_offset
+                click_y = win.top + 66
+                pag.click(click_x, click_y)
+                logger.info(
+                    "Clicked fallback WhatsApp %s call coords (%d, %d) for %r",
+                    kind,
+                    click_x,
+                    click_y,
+                    raw_contact,
+                )
+                return self._ok(
+                    f"Opened {raw_contact}'s chat and clicked the {kind} call button on WhatsApp.",
+                    action="whatsapp_call",
+                    contact=raw_contact,
+                    video=video,
+                    fallback_click=True,
+                )
+            except Exception as exc:
+                logger.debug("Fallback WhatsApp call click failed: %s", exc)
+
+        return self._error(
+            f"Opened WhatsApp chat for {raw_contact}, but could not locate the {kind} call button."
+        )
 
     def _whatsapp_send(self, contact: str, message: str = "") -> ToolResult:
         raw_contact = contact.strip()
@@ -594,7 +825,12 @@ class DesktopControlTool(BaseTool):
             if action == "open_app":
                 return self._open_app(str(params.get("app", "")))
             if action == "open_url":
-                return self._open_url(str(params.get("url", "")))
+                return self._open_url(
+                    str(params.get("url", "")),
+                    same_tab=bool(params.get("same_tab", False)),
+                )
+            if action == "navigate_same_tab":
+                return self._navigate_same_tab(str(params.get("url", "")))
             if action == "list_windows":
                 wins = self._list_windows()
                 return self._ok(
@@ -616,6 +852,11 @@ class DesktopControlTool(BaseTool):
             if action == "whatsapp_send":
                 return self._whatsapp_send(
                     str(params.get("contact", "")), str(params.get("message", ""))
+                )
+            if action == "whatsapp_call":
+                return self._whatsapp_call(
+                    str(params.get("contact", "")),
+                    video=bool(params.get("video", False)),
                 )
             if action == "write_and_open":
                 return self._write_and_open(
